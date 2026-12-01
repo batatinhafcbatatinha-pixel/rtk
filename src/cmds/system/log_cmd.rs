@@ -52,6 +52,8 @@ static FAILURE_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bSegmentation fault\b|\bAccess violation\b",
         r"|\bBUILD FAILED\b|\bBuild FAILED\b",
         r"|\bCMake Error\b",                              // CMake Error at x.cmake:12 (message):
+        r"|\bunhandled exception\b",                      // crash handlers
+        r"|\bdevice (removed|hung|lost)\b|DEVICE_(REMOVED|HUNG)", // GPU device loss
         r"|(?-i:(^|\s)\w*(Error|Exception):\s))"          // KeyError: 'x', RuntimeError: ... (case-sensitive)
     ))
     .unwrap()
@@ -109,8 +111,8 @@ fn analyze_logs(content: &str) -> String {
     let mut unique_warnings: Vec<String> = Vec::new();
     let mut unclassified_count = 0;
     let mut examples = Vec::new();
-    let mut failures: Vec<&str> = Vec::new();
-    let mut failures_more = 0usize;
+    let mut failure_counts: HashMap<String, usize> = HashMap::new();
+    let mut unique_failures: Vec<String> = Vec::new();
     // Leave room for error and warning details when the log is mostly routine output.
     const MAX_OTHER_EXAMPLES: usize = reduced(CAP_WARNINGS, 7);
 
@@ -128,11 +130,11 @@ fn analyze_logs(content: &str) -> String {
         // important lines in a log and were previously dropped as noise when they
         // didn't literally contain "error".
         if FAILURE_RE.is_match(line) {
-            if failures.len() < MAX_FAILURE_LINES && !failures.contains(&line) {
-                failures.push(line);
-            } else if failures.len() >= MAX_FAILURE_LINES {
-                failures_more += 1;
+            let count = failure_counts.entry(failure_key(line)).or_insert(0);
+            if *count == 0 {
+                unique_failures.push(line.to_string());
             }
+            *count += 1;
         }
         if ERROR_WORD_RE.is_match(line) {
             let count = error_counts.entry(normalized.clone()).or_insert(0);
@@ -189,22 +191,12 @@ fn analyze_logs(content: &str) -> String {
     }
     result.push(String::new());
 
-    if !failures.is_empty() {
-        result.push("[FAILURES]".to_string());
-        for f in &failures {
-            result.push(format!("   {}", truncate(f, 400)));
-        }
-        if failures_more > 0 {
-            result.push(format!("   ... +{} more failure lines", failures_more));
-        }
-        result.push(String::new());
-    }
-
-    // Errors and warnings: similar messages collapse into one family (first one shown, with its
-    // total count and variant count), in order of first appearance, so a rare line is never pushed
-    // out by a frequent one. Families past the cap stay recoverable through the recovery hint.
-    render_bucket(&mut result, "[ERRORS]", &unique_errors, &error_counts, 40, "log_errors");
-    render_bucket(&mut result, "[WARNINGS]", &unique_warnings, &warn_counts, 15, "log_warnings");
+    // Failures, errors and warnings: similar messages collapse into one family (first one shown,
+    // with its total count and variant count), in order of first appearance, so a rare line is
+    // never pushed out by a frequent one. Families past the cap stay recoverable via the hint.
+    render_bucket(&mut result, "[FAILURES]", &unique_failures, &failure_counts, MAX_FAILURE_LINES, "log_failures", 300, true);
+    render_bucket(&mut result, "[ERRORS]", &unique_errors, &error_counts, 40, "log_errors", 160, false);
+    render_bucket(&mut result, "[WARNINGS]", &unique_warnings, &warn_counts, 15, "log_warnings", 160, false);
 
     let tail: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
     if !tail.is_empty() {
@@ -218,6 +210,13 @@ fn analyze_logs(content: &str) -> String {
     result.join("\n")
 }
 
+fn failure_key(line: &str) -> String {
+    let plain = ANSI_RE.replace_all(line, "");
+    let plain = ISO_TS_RE.replace_all(&plain, "");
+    let plain = TIMESTAMP_RE.replace_all(&plain, "");
+    OFFSET_RE.replace_all(plain.trim(), "+OFF").to_string()
+}
+
 fn render_bucket(
     result: &mut Vec<String>,
     title: &str,
@@ -225,6 +224,8 @@ fn render_bucket(
     counts: &HashMap<String, usize>,
     cap: usize,
     slug: &str,
+    max_len: usize,
+    strict: bool,
 ) {
     if uniques.is_empty() {
         return;
@@ -232,17 +233,28 @@ fn render_bucket(
     let mut order: Vec<String> = Vec::new();
     let mut fams: HashMap<String, (usize, usize, usize)> = HashMap::new(); // key -> (first idx, total, variants)
     for (i, u) in uniques.iter().enumerate() {
-        let n = normalize_log_line(u, &TIMESTAMP_RE, &UUID_RE, &HEX_RE, &NUM_RE, &PATH_RE);
+        // Strict buckets (failures) count and group by the line itself with only colour codes,
+        // timestamps and +0x offsets folded: two compile errors on different lines or names stay
+        // apart, the same crash at different addresses folds into one.
+        let key = if strict {
+            failure_key(u)
+        } else {
+            // Family key: the whole message with only the parts that vary between repeats folded
+            // (colour codes, timestamps, quoted names, +0x offsets, decimal numbers). Hex status
+            // and exception codes are kept, they tell failures apart.
+            let plain = ANSI_RE.replace_all(u, "");
+            let plain = ISO_TS_RE.replace_all(&plain, "");
+            let plain = TIMESTAMP_RE.replace_all(&plain, "");
+            let plain = QUOTED_RE.replace_all(&plain, "'Q'");
+            let plain = OFFSET_RE.replace_all(&plain, "+OFF");
+            DEC_RE.replace_all(plain.trim(), "#").to_string()
+        };
+        let n = if strict {
+            failure_key(u)
+        } else {
+            normalize_log_line(u, &TIMESTAMP_RE, &UUID_RE, &HEX_RE, &NUM_RE, &PATH_RE)
+        };
         let c = *counts.get(&n).unwrap_or(&1);
-        // Family key: the whole message with only the parts that vary between repeats folded
-        // (colour codes, timestamps, quoted names, +0x offsets, decimal numbers). Hex status and
-        // exception codes are kept, they tell failures apart.
-        let plain = ANSI_RE.replace_all(u, "");
-        let plain = ISO_TS_RE.replace_all(&plain, "");
-        let plain = TIMESTAMP_RE.replace_all(&plain, "");
-        let plain = QUOTED_RE.replace_all(&plain, "'Q'");
-        let plain = OFFSET_RE.replace_all(&plain, "+OFF");
-        let key = DEC_RE.replace_all(plain.trim(), "#").to_string();
         match fams.get_mut(&key) {
             Some(f) => {
                 f.1 += c;
@@ -262,7 +274,7 @@ fn render_bucket(
         if total > 1 {
             s.push_str(&format!("[×{}] ", total));
         }
-        s.push_str(&truncate(&line, 160));
+        s.push_str(&truncate(&line, max_len));
         if variants > 1 {
             s.push_str(&format!("  (+{} variants)", variants - 1));
         }
@@ -410,6 +422,21 @@ mod tests {
         let result = analyze_logs(&log);
         assert!(result.contains("0xc0000005 at core.dll+0x2215c35"), "{result}");
         assert!(result.contains("variants"), "{result}");
+    }
+
+    #[test]
+    fn distinct_compile_errors_in_one_file_are_all_listed() {
+        let mut log = String::new();
+        for i in 0..30 {
+            log.push_str(&format!("[{i}/99] Building CXX object a/File{i}.cpp.obj\n"));
+        }
+        log.push_str("D:\\src\\Render.cpp(4821,17): error C2065: 'alpha': undeclared identifier\n");
+        log.push_str("D:\\src\\Render.cpp(4822,9): error C2065: 'beta': undeclared identifier\n");
+        log.push_str("D:\\src\\Render.cpp(5010,3): error C2039: 'flush': is not a member of 'Device'\n");
+        let result = analyze_logs(&log);
+        assert!(result.contains("(4821,17): error C2065: 'alpha'"), "{result}");
+        assert!(result.contains("(4822,9): error C2065: 'beta'"), "{result}");
+        assert!(result.contains("(5010,3): error C2039"), "{result}");
     }
 
     #[test]
