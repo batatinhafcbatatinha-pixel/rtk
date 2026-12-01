@@ -22,6 +22,42 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 static HEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"0x[0-9a-fA-F]+").unwrap());
 static NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{4,}\b").unwrap());
 static PATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/[\w./\-]+").unwrap());
+/// Severity words as whole words, so `libSceErrorDialog` or `-Werror` are not errors.
+static ERROR_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(errors?|fatal|panic(ked)?|critical|alert|emerg(ency)?|severe",
+        r"|fail(s|ed|ure)?|exception|crash(ed)?|assert(ion)?)\b"
+    ))
+    .unwrap()
+});
+static DEC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\b)\d+\b").unwrap());
+static QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"'[^']*'|"[^"]*""#).unwrap());
+static OFFSET_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\+0x[0-9a-fA-F]+").unwrap());
+static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
+static ISO_TS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.,]?\d*Z?").unwrap());
+/// Lines that state a build or run failed. They are always shown, all of them, first.
+static FAILURE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(\berror\s+[A-Z]{1,4}\d{2,5}\b",          // MSVC: error C2065, LNK2019
+        r"|:\s*(fatal\s+)?error\s*(\[[^\]]*\])?\s*:",    // gcc/clang/rustc: file:1:2: error:
+        r"|(?-i:^\s*error(\[\w+\])?:)",                 // rustc/cargo: error[E0425]: (not "ERROR:" log levels)
+        r"|^\s*FAILED:",                                   // ninja
+        r"|ninja: build stopped",
+        r"|\bmake(\[\d+\])?: \*\*\*",                   // make: *** [x] Error 1
+        r"|\bfatal error\b",
+        r"|\bunresolved external symbol\b",
+        r"|Traceback \(most recent call last\)",
+        r"|\bpanicked at\b",
+        r"|\bSegmentation fault\b|\bAccess violation\b",
+        r"|\bBUILD FAILED\b|\bBuild FAILED\b",
+        r"|\bCMake Error\b",                              // CMake Error at x.cmake:12 (message):
+        r"|(?-i:(^|\s)\w*(Error|Exception):\s))"          // KeyError: 'x', RuntimeError: ... (case-sensitive)
+    ))
+    .unwrap()
+});
+const MAX_FAILURE_LINES: usize = 60;
+const TAIL_LINES: usize = 5;
 
 /// Filter and deduplicate log output
 pub fn run_file(file: &Path, verbose: u8) -> Result<()> {
@@ -73,6 +109,8 @@ fn analyze_logs(content: &str) -> String {
     let mut unique_warnings: Vec<String> = Vec::new();
     let mut unclassified_count = 0;
     let mut examples = Vec::new();
+    let mut failures: Vec<&str> = Vec::new();
+    let mut failures_more = 0usize;
     // Leave room for error and warning details when the log is mostly routine output.
     const MAX_OTHER_EXAMPLES: usize = reduced(CAP_WARNINGS, 7);
 
@@ -89,16 +127,17 @@ fn analyze_logs(content: &str) -> String {
         // (CRITICAL, FATAL, ALERT, EMERGENCY, SEVERE, PANIC) — these are the most
         // important lines in a log and were previously dropped as noise when they
         // didn't literally contain "error".
-        if line_lower.contains("error")
-            || line_lower.contains("fatal")
-            || line_lower.contains("panic")
-            || line_lower.contains("critical")
-            || line_lower.contains("alert")
-            || line_lower.contains("emerg")
-            || line_lower.contains("severe")
-        {
+        if FAILURE_RE.is_match(line) {
+            if failures.len() < MAX_FAILURE_LINES && !failures.contains(&line) {
+                failures.push(line);
+            } else if failures.len() >= MAX_FAILURE_LINES {
+                failures_more += 1;
+            }
+        }
+        if ERROR_WORD_RE.is_match(line) {
             let count = error_counts.entry(normalized.clone()).or_insert(0);
-            if *count == 0 {
+            // A failure line is already printed whole under [FAILURES]; count it, list it once.
+            if *count == 0 && !FAILURE_RE.is_match(line) {
                 unique_errors.push(line.to_string());
             }
             *count += 1;
@@ -150,91 +189,93 @@ fn analyze_logs(content: &str) -> String {
     }
     result.push(String::new());
 
-    // Errors with counts
-    if !unique_errors.is_empty() {
-        result.push("[ERRORS]".to_string());
-
-        // Sort by count
-        let mut error_list: Vec<_> = error_counts.iter().collect();
-        error_list.sort_by(|a, b| b.1.cmp(a.1));
-
-        const MAX_LOG_ERRORS: usize = CAP_WARNINGS;
-        for (normalized, count) in error_list.iter().take(MAX_LOG_ERRORS) {
-            // Find original message
-            let original = unique_errors
-                .iter()
-                .find(|e| {
-                    &normalize_log_line(e, &TIMESTAMP_RE, &UUID_RE, &HEX_RE, &NUM_RE, &PATH_RE)
-                        == *normalized
-                })
-                .map(|s| s.as_str())
-                .unwrap_or(normalized);
-
-            let truncated = if original.len() > 100 {
-                let t: String = original.chars().take(97).collect();
-                format!("{}...", t)
-            } else {
-                original.to_string()
-            };
-
-            if **count > 1 {
-                result.push(format!("   [×{}] {}", count, truncated));
-            } else {
-                result.push(format!("   {}", truncated));
-            }
+    if !failures.is_empty() {
+        result.push("[FAILURES]".to_string());
+        for f in &failures {
+            result.push(format!("   {}", truncate(f, 400)));
         }
-
-        if error_list.len() > MAX_LOG_ERRORS {
-            result.push(format!(
-                "   ... +{} more unique errors",
-                error_list.len() - MAX_LOG_ERRORS
-            ));
+        if failures_more > 0 {
+            result.push(format!("   ... +{} more failure lines", failures_more));
         }
         result.push(String::new());
     }
 
-    // Warnings with counts
-    if !unique_warnings.is_empty() {
-        result.push("[WARNINGS]".to_string());
+    // Errors and warnings: similar messages collapse into one family (first one shown, with its
+    // total count and variant count), in order of first appearance, so a rare line is never pushed
+    // out by a frequent one. Families past the cap stay recoverable through the recovery hint.
+    render_bucket(&mut result, "[ERRORS]", &unique_errors, &error_counts, 40, "log_errors");
+    render_bucket(&mut result, "[WARNINGS]", &unique_warnings, &warn_counts, 15, "log_warnings");
 
-        let mut warn_list: Vec<_> = warn_counts.iter().collect();
-        warn_list.sort_by(|a, b| b.1.cmp(a.1));
-
-        // warnings are lower severity than errors — show fewer.
-        const MAX_LOG_WARNS: usize = reduced(CAP_WARNINGS, 5);
-        for (normalized, count) in warn_list.iter().take(MAX_LOG_WARNS) {
-            let original = unique_warnings
-                .iter()
-                .find(|w| {
-                    &normalize_log_line(w, &TIMESTAMP_RE, &UUID_RE, &HEX_RE, &NUM_RE, &PATH_RE)
-                        == *normalized
-                })
-                .map(|s| s.as_str())
-                .unwrap_or(normalized);
-
-            let truncated = if original.len() > 100 {
-                let t: String = original.chars().take(97).collect();
-                format!("{}...", t)
-            } else {
-                original.to_string()
-            };
-
-            if **count > 1 {
-                result.push(format!("   [×{}] {}", count, truncated));
-            } else {
-                result.push(format!("   {}", truncated));
-            }
-        }
-
-        if warn_list.len() > MAX_LOG_WARNS {
-            result.push(format!(
-                "   ... +{} more unique warnings",
-                warn_list.len() - MAX_LOG_WARNS
-            ));
+    let tail: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    if !tail.is_empty() {
+        result.push(String::new());
+        result.push("[TAIL]".to_string());
+        for l in &tail[tail.len().saturating_sub(TAIL_LINES)..] {
+            result.push(format!("   {}", truncate(l, 400)));
         }
     }
 
     result.join("\n")
+}
+
+fn render_bucket(
+    result: &mut Vec<String>,
+    title: &str,
+    uniques: &[String],
+    counts: &HashMap<String, usize>,
+    cap: usize,
+    slug: &str,
+) {
+    if uniques.is_empty() {
+        return;
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut fams: HashMap<String, (usize, usize, usize)> = HashMap::new(); // key -> (first idx, total, variants)
+    for (i, u) in uniques.iter().enumerate() {
+        let n = normalize_log_line(u, &TIMESTAMP_RE, &UUID_RE, &HEX_RE, &NUM_RE, &PATH_RE);
+        let c = *counts.get(&n).unwrap_or(&1);
+        // Family key: the whole message with only the parts that vary between repeats folded
+        // (colour codes, timestamps, quoted names, +0x offsets, decimal numbers). Hex status and
+        // exception codes are kept, they tell failures apart.
+        let plain = ANSI_RE.replace_all(u, "");
+        let plain = ISO_TS_RE.replace_all(&plain, "");
+        let plain = TIMESTAMP_RE.replace_all(&plain, "");
+        let plain = QUOTED_RE.replace_all(&plain, "'Q'");
+        let plain = OFFSET_RE.replace_all(&plain, "+OFF");
+        let key = DEC_RE.replace_all(plain.trim(), "#").to_string();
+        match fams.get_mut(&key) {
+            Some(f) => {
+                f.1 += c;
+                f.2 += 1;
+            }
+            None => {
+                fams.insert(key.clone(), (i, c, 1));
+                order.push(key);
+            }
+        }
+    }
+    result.push(title.to_string());
+    for key in order.iter().take(cap) {
+        let (i, total, variants) = fams[key];
+        let line = ANSI_RE.replace_all(&uniques[i], "").to_string();
+        let mut s = String::from("   ");
+        if total > 1 {
+            s.push_str(&format!("[×{}] ", total));
+        }
+        s.push_str(&truncate(&line, 160));
+        if variants > 1 {
+            s.push_str(&format!("  (+{} variants)", variants - 1));
+        }
+        result.push(s);
+    }
+    if order.len() > cap {
+        let hidden: Vec<&str> = order[cap..].iter().map(|k| uniques[fams[k].0].as_str()).collect();
+        let hint = crate::core::tee::force_tee_tail_hint(&hidden.join("\n"), slug, 1)
+            .map(|h| format!(" {}", h))
+            .unwrap_or_default();
+        result.push(format!("   ... +{} more{}", order.len() - cap, hint));
+    }
+    result.push(String::new());
 }
 
 fn normalize_log_line(
@@ -245,7 +286,9 @@ fn normalize_log_line(
     num_re: &Regex,
     path_re: &Regex,
 ) -> String {
-    let mut normalized = timestamp_re.replace_all(line, "").to_string();
+    let plain = ANSI_RE.replace_all(line, "");
+    let plain = ISO_TS_RE.replace_all(&plain, "");
+    let mut normalized = timestamp_re.replace_all(&plain, "").to_string();
     normalized = uuid_re.replace_all(&normalized, "<UUID>").to_string();
     normalized = hex_re.replace_all(&normalized, "<HEX>").to_string();
     normalized = num_re.replace_all(&normalized, "<NUM>").to_string();
@@ -265,7 +308,8 @@ mod tests {
         }
         let result = run_stdin_str(&log);
         assert!(
-            result.ends_with(concat!(
+            // The log now ends with its [TAIL] block, so the summary is checked in place.
+            result.contains(concat!(
                 "   [other] 80 unclassified lines\n",
                 "      api-log-line\n",
                 "      request served id=1\n",
@@ -282,7 +326,7 @@ mod tests {
         let over_limit = "界".repeat(101);
         let result = run_stdin_str(&format!("{at_limit}\n{over_limit}\n"));
         let expected = format!("      {at_limit}\n      {}...\n", "界".repeat(97));
-        assert!(result.ends_with(&expected), "{result}");
+        assert!(result.contains(&expected), "{result}");
     }
 
     #[test]
@@ -328,6 +372,55 @@ mod tests {
             result.contains("WARNINGS"),
             "notice should count as warning"
         );
+    }
+
+    #[test]
+    fn build_failure_is_never_hidden_by_noisy_error_words() {
+        let mut log = String::new();
+        for i in 0..40 {
+            log.push_str(&format!("[{i}/99] Building CXX object libs/libSceErrorDialog/src/Err{i}.cpp.obj\n"));
+            log.push_str(&format!("[{i}/99] Patching NIDs for libSceErrorDialog{i}\n"));
+        }
+        log.push_str("D:\\src\\GraphicsRender.cpp(4821,17): error C2065: 'x': undeclared identifier\n");
+        log.push_str("FAILED: emulator.dir/src/GraphicsRender.cpp.obj\n");
+        for i in 0..40 {
+            log.push_str(&format!("[{i}/99] Building CXX object more/File{i}.cpp.obj\n"));
+        }
+        log.push_str("ninja: build stopped: subcommand failed.\n");
+        let result = analyze_logs(&log);
+        assert!(result.contains("error C2065: 'x': undeclared identifier"), "{result}");
+        assert!(result.contains("FAILED: emulator.dir/src/GraphicsRender.cpp.obj"), "{result}");
+        assert!(result.contains("ninja: build stopped"), "{result}");
+        let errors = result.split("[ERRORS]").nth(1).unwrap_or("");
+        assert!(!errors.contains("libSceErrorDialog"), "{result}");
+        assert_eq!(result.matches("error C2065").count(), 1, "{result}");
+    }
+
+    #[test]
+    fn rare_failure_is_not_folded_into_a_frequent_one() {
+        let mut log = String::new();
+        for i in 0..120 {
+            log.push_str(&format!("app: unhandled exception 0x80000003 at core.dll+0x1ce{i:03x}\n"));
+            log.push_str(&format!("INFO step {i}\n"));
+        }
+        log.push_str("app: unhandled exception 0xc0000005 at core.dll+0x2215c35 (write 0x0)\n");
+        for i in 0..50 {
+            log.push_str(&format!("WARN shader {i} compile failed, retrying\n"));
+        }
+        let result = analyze_logs(&log);
+        assert!(result.contains("0xc0000005 at core.dll+0x2215c35"), "{result}");
+        assert!(result.contains("variants"), "{result}");
+    }
+
+    #[test]
+    fn log_tail_is_always_kept() {
+        let mut log = String::new();
+        for i in 0..200 {
+            log.push_str(&format!("INFO step {i}\n"));
+        }
+        log.push_str("last thing the program said\n");
+        let result = analyze_logs(&log);
+        assert!(result.contains("[TAIL]") && result.contains("last thing the program said"), "{result}");
     }
 
     #[test]

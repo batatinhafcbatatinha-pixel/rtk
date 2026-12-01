@@ -1013,10 +1013,12 @@ pub fn run(
     let mut shown = 0;
     let mut skipped_files = 0;
     let mut skipped_block = String::new();
+    let mut skipped_list = String::new();
     for (idx, (file, entries)) in files.into_iter().enumerate() {
         if shown >= max_results {
             skipped_files += 1;
             skipped_block.push_str(&match_block(file, entries));
+            skipped_list.push_str(&format!("  {} ({} matches, not shown)\n", compact_path(file), entries.len()));
             continue;
         }
 
@@ -1070,7 +1072,8 @@ pub fn run(
         let hint = crate::core::tee::force_tee_tail_hint(&skipped_block, "grep_skipped", 1)
             .map(|h| format!(" {}", h))
             .unwrap_or_default();
-        body.push_str(&format!("+{} more files{}\n", skipped_files, hint));
+        body.push_str(&format!("+{} more files{}:\n", skipped_files, hint));
+        body.push_str(&skipped_list);
     }
 
     // Switch to the grouped form only when capping actually shrank the output;
